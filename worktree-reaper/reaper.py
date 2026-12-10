@@ -120,12 +120,92 @@ def managed(root, worktree):
             and not worktree.get("bare"))
 
 
+WORK = ("commit", "cherry-pick", "revert", "am")
+
+
 def has_work(root, branch, run=git):
-    """The branch got a commit or update after its creation. A fresh worktree sits at the tip of
-    origin's default branch and so looks landed; its reflog holds only the creation entry. With
-    no reflog the answer is no: never remove what cannot be told from a fresh checkout."""
+    """Someone committed on the branch. A fresh worktree sits at the tip of origin's default
+    branch and so looks landed, and so does one that was only brought up to date with it (a
+    fast-forward merge, pull or rebase of a branch with nothing of its own): none of those
+    reflog entries is work. With no reflog the answer is no: never remove what cannot be told
+    from a fresh checkout."""
     log = run(["reflog", "show", "--format=%gs", f"refs/heads/{branch}"], root)
-    return log.returncode == 0 and len([line for line in log.stdout.splitlines() if line.strip()]) > 1
+    if log.returncode != 0:
+        return False
+    return any(line.strip().startswith(WORK) for line in log.stdout.splitlines())
+
+
+def ps_table():
+    """{pid: (ppid, command name)} of every process, or {} when ps cannot tell."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2].strip()))
+    return table
+
+
+def process_cwds():
+    """{pid: working directory} of every process this user can see, or None when unknown."""
+    if os.path.isdir("/proc/self"):
+        cwds = {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    cwds[int(name)] = os.readlink(f"/proc/{name}/cwd")
+                except OSError:
+                    pass
+        return cwds
+    if shutil.which("lsof") is None:
+        return None
+    try:
+        out = subprocess.run(["lsof", "-nP", "-w", "-d", "cwd", "-Fpn"], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    cwds, pid = {}, None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            cwds[pid] = line[1:]
+    return cwds
+
+
+def outside_users(paths, ps=ps_table, cwds=process_cwds):
+    """The checkouts among `paths` that a process outside Herdr works in: an agent or tool that
+    some other program started there (a background session, a build), which Herdr's agent list
+    cannot see. Processes in Herdr panes are left to the agent and focus checks. When the
+    processes cannot be listed every checkout counts as used, so nothing is removed blind."""
+    paths = [real(p) for p in paths]
+    if not paths:
+        return set()
+    table, where = ps(), cwds()
+    if not table or where is None:
+        return set(paths)
+
+    def in_herdr(pid):
+        seen = set()
+        while pid in table and pid not in seen and pid > 1:
+            seen.add(pid)
+            ppid, name = table[pid]
+            if name == "herdr" or pid == os.getpid():
+                return True
+            pid = ppid
+        return False
+
+    used = set()
+    for pid, cwd in where.items():
+        cwd = real(cwd)
+        for path in paths:
+            if path not in used and (cwd == path or cwd.startswith(path + os.sep)) and not in_herdr(pid):
+                used.add(path)
+    return used
 
 
 def landed(root, branch, sha, base, gh_cache, now, run=git, gh=gh_merged_heads):
@@ -280,7 +360,8 @@ def report(call, space, text):
         print(error, file=sys.stderr, flush=True)
 
 
-def cycle(state, *, call=rpc, run=git, now=time.time, force=False, config=None, gh=gh_merged_heads):
+def cycle(state, *, call=rpc, run=git, now=time.time, force=False, config=None, gh=gh_merged_heads,
+          users=outside_users):
     """One pass over every repository that has an open space. Returns the removal lines.
 
     `state` (JSON-serialisable, kept by the caller) holds `fetched` ({root: time}), `pending`
@@ -345,6 +426,8 @@ def cycle(state, *, call=rpc, run=git, now=time.time, force=False, config=None, 
             if space and (space in busy or (focused and not force)):
                 continue
             if not clean(path, run):
+                continue
+            if real(path) in users([path]):
                 continue
             line = remove(root, worktree, space, base, call, run)
             if line:

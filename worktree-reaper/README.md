@@ -14,11 +14,16 @@ prunable or detached one, or the main checkout) is removed when **all** of these
   fast-forwards, rebase landings and merge-commit pull requests. Failing that, a merged pull
   request whose head is the tip (squash merges) counts, checked with a signed-in `gh`
   (cached for 30 minutes; skipped without `gh`).
-- **Has work.** The branch's reflog holds more than its creation entry. A fresh worktree sits at
-  the tip of the default branch and would otherwise look landed.
+- **Has work.** The branch's reflog shows a commit made on it (`commit`, `cherry-pick`, `revert`
+  or `am`). A fresh worktree sits at the tip of the default branch and would otherwise look
+  landed, and so does one that was only brought up to date with it (a fast-forward merge, pull,
+  rebase or reset).
 - **Clean.** `git status --porcelain --untracked-files=all` is empty (ignored files such as
   `node_modules` are fine).
-- **Idle.** Its space, if open, is not focused and has no `working` or `blocked` agent.
+- **Idle.** Its space, if open, is not focused and has no `working` or `blocked` agent, and no
+  process outside Herdr works in the checkout (a background agent or build that another
+  program started there, which Herdr's agent list cannot see; read with `ps` and `lsof`, or
+  `/proc` on Linux). When the processes cannot be listed, nothing is removed.
 - **Grace.** It stayed landed for 2 minutes, or for 4 hours when an agent (even an idle one) is
   still in its space, since a session often merges and then waits for feedback. A new commit
   resets the timer.

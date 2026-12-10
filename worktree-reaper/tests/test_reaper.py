@@ -129,6 +129,27 @@ class Landed(unittest.TestCase):
         self.assertFalse(r.has_work("/r", "x", none))
         self.assertFalse(r.has_work("/r", "x", broken))
 
+    def test_bringing_a_branch_up_to_date_is_not_work(self):
+        for log in ("merge origin/dev: Fast-forward\nbranch: Created from origin/dev\n",
+                    "pull: Fast-forward\nbranch: Created from dev\n",
+                    "rebase (finish): refs/heads/x onto abc\nbranch: Created from dev\n",
+                    "reset: moving to origin/dev\nbranch: Created from dev\n"):
+            self.assertFalse(r.has_work("/r", "x", fake_git({("reflog",): (0, log)})), log)
+        for log in ("commit (amend): x\nbranch: Created from dev\n",
+                    "cherry-pick: x\nmerge origin/dev: Fast-forward\nbranch: Created\n"):
+            self.assertTrue(r.has_work("/r", "x", fake_git({("reflog",): (0, log)})), log)
+
+    def test_outside_users_are_processes_working_in_a_checkout_outside_herdr(self):
+        table = {10: (1, "herdr"), 11: (10, "zsh"), 12: (11, "pi"), 20: (1, "node"), 21: (20, "pi")}
+        a, b = os.path.realpath(tempfile.mkdtemp()), os.path.realpath(tempfile.mkdtemp())
+        # A shell and Pi in a Herdr pane do not count; a Pi another program started does.
+        cwds = {11: a, 12: os.path.join(a, "sub"), 21: os.path.join(b, "pkg")}
+        self.assertEqual(r.outside_users([a, b], ps=lambda: table, cwds=lambda: cwds), {b})
+        self.assertEqual(r.outside_users([a], ps=lambda: table, cwds=lambda: cwds), set())
+        # When processes cannot be listed, every checkout counts as used.
+        self.assertEqual(r.outside_users([a], ps=lambda: table, cwds=lambda: None), {a})
+        self.assertEqual(r.outside_users([a], ps=lambda: {}, cwds=lambda: cwds), {a})
+
     def test_git_never_raises(self):
         with patch.object(r.subprocess, "run", side_effect=OSError("no git")):
             result = r.git(["status"], "/tmp")
@@ -198,6 +219,7 @@ class Cycle(unittest.TestCase):
 
     def run_cycle(self, at=0, **kwargs):
         self.clock = 1000.0 + at
+        kwargs.setdefault("users", lambda paths: set())
         return r.cycle(self.state, call=self.call, now=lambda: self.clock,
                        gh=lambda *a: None, **kwargs)
 
@@ -247,6 +269,15 @@ class Cycle(unittest.TestCase):
         lines = self.run_cycle(2, force=True)
         self.assertEqual(self.removed, ["landed"])
         self.assertEqual(len(lines), 1)
+
+    def test_a_checkout_in_use_outside_herdr_is_never_removed(self):
+        self.agents = []
+        landed = os.path.realpath(self.root / ".worktrees" / "landed")
+        self.assertEqual(self.run_cycle(0, users=lambda paths: {landed}), [])
+        self.assertEqual(self.run_cycle(r.GRACE_EMPTY + 1, users=lambda paths: {landed}), [])
+        self.assertEqual(self.run_cycle(r.GRACE_EMPTY + 2, force=True, users=lambda paths: {landed}), [])
+        self.assertEqual(self.removed, [])
+        self.assertEqual(len(self.run_cycle(r.GRACE_EMPTY + 3)), 1)
 
     def test_a_focused_space_waits_unless_forced(self):
         self.agents = []
